@@ -1,4 +1,4 @@
-import os, json, requests, sys
+import os, json, requests, sys, pathlib
 
 API = "https://api.github.com"
 
@@ -7,83 +7,94 @@ def gh(method, path, token, **kwargs):
         "Authorization": f"Bearer {token}",
         "Accept": "application/vnd.github+json",
     }
-    r = requests.request(method, f"{API}{path}", headers=headers, **kwargs)
+    url = f"{API}{path}"
+    r = requests.request(method, url, headers=headers, timeout=30, **kwargs)
     if not r.ok:
-        print(f"[GH ERROR] {r.status_code} {r.text}", file=sys.stderr)
+        print(f"[GH ERROR] {method} {url} -> {r.status_code}: {r.text}", file=sys.stderr)
         raise SystemExit(1)
     return r.json() if r.text else {}
 
 def post_issue_comment(repo, issue_number, body, token):
-    # PR-level (conversation) comment
     return gh("POST", f"/repos/{repo}/issues/{issue_number}/comments", token, json={"body": body})
 
 def reply_to_review_comment(repo, review_comment_id, body, token):
     # Inline Files-changed thread reply
-    # POST /repos/{owner}/{repo}/pulls/comments/{comment_id}/replies
     return gh("POST", f"/repos/{repo}/pulls/comments/{review_comment_id}/replies", token, json={"body": body})
+
+def load_event():
+    p = os.environ.get("GITHUB_EVENT_PATH")
+    if not p or not pathlib.Path(p).exists():
+        print("[ERR] GITHUB_EVENT_PATH not found", file=sys.stderr)
+        raise SystemExit(1)
+    with open(p, "r", encoding="utf-8") as f:
+        return json.load(f)
 
 def main():
     token = os.environ["GITHUB_TOKEN"]
     repo  = os.environ["GITHUB_REPOSITORY"]
     event_name = os.environ.get("GITHUB_EVENT_NAME")
+    event = load_event()
 
-    with open(os.environ["GITHUB_EVENT_PATH"], "r", encoding="utf-8") as f:
-        event = json.load(f)
+    print(f"[INFO] event_name={event_name}")
 
-    # Avoid loops if we (a bot) triggered this
+    # Ignore bot loops
     actor = (event.get("comment") or {}).get("user", {}).get("login", "")
     if actor.endswith("[bot]"):
+        print("[INFO] Ignoring bot actor")
         return
 
-    # Two pathways: PR conversation (issue_comment) vs. inline diff (pull_request_review_comment)
+    # ----- PR conversation comments -----
     if event_name == "issue_comment":
         issue = event.get("issue") or {}
         if not issue.get("pull_request"):
-            return  # ignore non-PR issues
+            print("[INFO] Issue comment not on a PR; ignore.")
+            return
+
         pr_number = issue["number"]
         body = (event.get("comment") or {}).get("body", "") or ""
-
         cmd = body.strip().lower()
+
         if cmd == "/accept":
             post_issue_comment(
                 repo, pr_number,
-                "✅ **Accepted (Demo)** Posting the improved text as a new PR comment:\n\n> _[MVP placeholder expanded comment goes here]_",
+                "✅ **Accepted (Demo)** Posting a cleaned-up version as a new PR comment:\n\n> _[MVP placeholder expanded comment]_",
                 token
             )
             return
+
         if cmd == "/revise":
             post_issue_comment(
                 repo, pr_number,
-                "🔁 **Revised version (Demo)**\n\n> _[MVP placeholder alternate wording goes here]_",
+                "🔁 **Revised (Demo)**\n\n> _[MVP placeholder alternate wording]_",
                 token
             )
             return
 
-        demo_reply = (
+        demo = (
             "### ✨ Proposed clearer wording (Demo, no-AI)\n"
-            "This is a placeholder reply for PR conversation comments.\n"
-            "- Make the point specific (what/where/why)\n"
-            "- Offer a concrete next step\n\n"
-            "> Reply with `/accept` to post this version as a new comment,\n"
-            "> or `/revise` to see an alternate variant."
+            "This is a placeholder response for PR conversation comments.\n"
+            "- Be specific (what/where/why)\n"
+            "- Offer an actionable next step\n\n"
+            "> Reply with `/accept` to post this version, or `/revise` for another variant."
         )
-        post_issue_comment(repo, pr_number, demo_reply, token)
+        post_issue_comment(repo, pr_number, demo, token)
         return
 
+    # ----- Inline Files-changed comments -----
     if event_name == "pull_request_review_comment":
-        # This is an inline Files-changed review comment
         review_cmt = event.get("comment") or {}
         review_comment_id = review_cmt.get("id")
         if not review_comment_id:
+            print("[ERR] No review comment id")
             return
 
-        body = review_cmt.get("body", "") or ""
-        cmd = body.strip().lower()
+        body = (review_cmt.get("body") or "").strip()
+        cmd = body.lower()
 
         if cmd == "/accept":
             reply_to_review_comment(
                 repo, review_comment_id,
-                "✅ **Accepted (Demo)**\n\n> _[MVP placeholder expanded inline comment goes here]_",
+                "✅ **Accepted (Demo)**\n\n> _[MVP placeholder expanded inline comment]_",
                 token
             )
             return
@@ -91,25 +102,22 @@ def main():
         if cmd == "/revise":
             reply_to_review_comment(
                 repo, review_comment_id,
-                "🔁 **Revised version (Demo)**\n\n> _[MVP placeholder alternate inline wording goes here]_",
+                "🔁 **Revised (Demo)**\n\n> _[MVP placeholder alternate inline wording]_",
                 token
             )
             return
 
-        # Normal path: someone wrote/edited an inline comment → reply in that inline thread
         demo_inline = (
             "### ✨ Proposed clearer inline wording (Demo, no-AI)\n"
-            "This is a placeholder to show end-to-end **Files changed** integration.\n"
-            "- Be specific about the symbol/line\n"
-            "- Suggest an actionable improvement\n\n"
-            "> Reply with `/accept` to post this as a new inline reply,\n"
-            "> or `/revise` for an alternate variant."
+            "This shows end-to-end **Files changed** integration.\n"
+            "- Point to the symbol/line\n"
+            "- Suggest a concrete improvement\n\n"
+            "> Reply inline with `/accept` or `/revise`."
         )
         reply_to_review_comment(repo, review_comment_id, demo_inline, token)
         return
 
-    # Other events ignored for this MVP
-    return
+    print("[INFO] Event not handled by MVP")
 
 if __name__ == "__main__":
     main()
